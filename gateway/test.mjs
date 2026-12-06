@@ -87,9 +87,9 @@ test("media off by default, strict pending attachment and passive reply",async(t
  });
  assert.ok((await s.subscribe())[1].result.id);
  assert.equal((await s.inbound({...mention,media:[{...photo,url:"https://external.invalid"}]}))[0],400);
- assert.equal((await s.inbound({...mention,media:[{...txt,scope:"recent"}]}))[0],400);
+ assert.equal((await s.inbound({...mention,media:[{...txt,scope:"wrong"}]}))[0],400);
  assert.equal((await s.inbound({...mention,media:[{...photo,data:txt.data}]}))[0],400);
- assert.equal((await s.inbound({...mention,media:[photo,{...txt,scope:"quoted"}]}))[0],202);
+ assert.equal((await s.inbound({...mention,media:[photo,{...txt,scope:"recent"}]}))[0],202);
  assert.deepEqual(events[1].data,{id});
  const rpc=(name,args,owner)=>s.rpc("tools/call",{name,arguments:args},owner);
  const summary=(await rpc("astrdot_read_mention",{id}))[1].result;

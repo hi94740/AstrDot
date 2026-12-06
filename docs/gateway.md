@@ -43,10 +43,14 @@ every content type needs an end-to-end check.
 only in the local group cache for up to 24 hours, subject to the existing
 500-row bound and QQ URL expiry. Normal images do not wake the Dot, and aren't
 downloaded until a genuine mention explicitly asks about an earlier image.
-Turning image history off purges historical media references. Non-image
-files are not cached as history. An inline QQ quote may supply an attachment
-directly; a quote ID can only resolve a previously cached image from the
-same group. There is no fetch of QQ history or older message backfill.
+`ASTRDOT_FILE_HISTORY_ENABLED=1` can independently retain recent supported
+TXT/PDF/ZIP file links under the same base switches and limits. It records
+only QQ's temporary URL, content type and display name, not the original file.
+A genuine mention must ask about a previous file or name the file to fetch it;
+named requests do not fall back to other files. Both switches default off;
+turning either one off removes its cached links. An inline QQ quote may supply
+an attachment directly; a quote ID can only resolve a previously cached
+attachment in an enabled category from the same group. There is no fetch of QQ history or older message backfill.
 
 For one pending mention, at most three eligible attachments are tried.
 Images are bounded JPEG previews. Small UTF-8 TXT, PDF and ZIP files may be

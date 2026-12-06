@@ -1,6 +1,7 @@
 """AstrDot AstrBot v4.30.3 adapter for normal QQ official bot groups."""
 import asyncio
 import os
+import re
 import time
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -11,7 +12,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At, Plain
 from astrbot.api.star import Context, Star, StarTools, register
 
-from .core import Bridge, Inbound, MentionGate, Queue, REPLY_SECONDS, IMAGE_HISTORY_HINT, reply_text, source_epoch, wants_history
+from .core import Bridge, Inbound, MentionGate, Queue, REPLY_SECONDS, FILE_HISTORY_HINT, IMAGE_HISTORY_HINT, reply_text, source_epoch, wants_history
 
 from .media import collect, decode_outgoing, fetch, get_field, MAX_ITEMS
 
@@ -31,6 +32,7 @@ class AstrDot(Star):
         self.retain_history = os.getenv("ASTRDOT_HISTORY_ENABLED", "0") == "1"
         self.media_enabled = os.getenv("ASTRDOT_MEDIA_ENABLED", "0") == "1"
         self.image_history = self.media_enabled and self.retain_history and os.getenv("ASTRDOT_IMAGE_HISTORY_ENABLED", "0") == "1"
+        self.file_history = self.media_enabled and self.retain_history and os.getenv("ASTRDOT_FILE_HISTORY_ENABLED", "0") == "1"
         self.media_routes = {}
         self.platform_id = os.getenv("ASTRDOT_PLATFORM_ID", "").strip()
 
@@ -51,7 +53,7 @@ class AstrDot(Star):
         self.queue = Queue(db, token, self.platform_id, groups,
                            env_set("ASTRDOT_SENDERS"), env_set("ASTRDOT_SELF_IDS"))
         self.queue.prune(retain_history=self.retain_history)
-        self.queue.prune_media(self.media_enabled, self.image_history)
+        self.queue.prune_media(self.media_enabled, self.image_history, self.file_history)
         self.worker = asyncio.create_task(self.run_worker())
         logger.info("AstrDot enabled for consented QQ group messages.")
 
@@ -110,7 +112,7 @@ class AstrDot(Star):
             return
         original_id = str(getattr(raw, "id", "") or "")
         text = "".join(part.text for part in event.get_messages() if isinstance(part, Plain))
-        refs = collect(raw) if self.media_enabled and (called or self.image_history) else []
+        refs = collect(raw) if self.media_enabled and (called or self.image_history or self.file_history) else []
         # Quote fields come exclusively from the authenticated QQ group event.
         quote_id, inline = None, []
         if self.media_enabled and called:
@@ -128,6 +130,7 @@ class AstrDot(Star):
         request_id = self.queue.record(
             Inbound(group, sender, original_id, text or ("［引用附件］" if inline else ""), called, stamp, tuple(refs)),
             retain_history=self.retain_history, retain_media_history=self.image_history,
+            retain_file_history=self.file_history,
         )
         if request_id:
             self.mention_gate.mark(other_bot)
@@ -153,7 +156,7 @@ class AstrDot(Star):
 
     async def tick(self):
         self.queue.prune(retain_history=self.retain_history)
-        self.queue.prune_media(self.media_enabled, self.image_history)
+        self.queue.prune_media(self.media_enabled, self.image_history, self.file_history)
         now = time.time()
         self.routes = {k: v for k, v in self.routes.items() if v[0] > now}
         self.media_routes = {k: v for k, v in self.media_routes.items() if k in self.routes}
@@ -168,7 +171,12 @@ class AstrDot(Star):
                 if row["id"] in self.media_routes:
                     _, quote_id, inline = self.media_routes[row["id"]]
                     earlier = self.image_history and bool(IMAGE_HISTORY_HINT.search(row["text"])) and wants_history(row["text"])
-                    refs = self.queue.media_for(row, quote_id, earlier, self.image_history)
+                    query = row["text"].casefold()
+                    named_file = bool(re.search(r"[\w-]\.(?:pdf|zip|txt)\b", query))
+                    files = self.file_history and (named_file or (bool(FILE_HISTORY_HINT.search(query)) and wants_history(query)))
+                    refs = self.queue.media_for(row, quote_id, earlier, self.image_history,
+                                               earlier_files=files, allow_quoted_files=self.file_history,
+                                               filename_query=query if named_file else "")
                     refs.extend(("quoted", ref) for ref in inline)
                     refs.sort(key=lambda item: {"current": 0, "quoted": 1, "recent": 2}[item[0]])
                     media, seen = [], set()

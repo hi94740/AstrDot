@@ -16,6 +16,7 @@ REPLY_SECONDS = 270  # Safety margin for QQ's 5-minute passive reply window.
 MESSAGE_LIMIT = 1200
 HISTORY_LIMIT = 8
 MAX_GROUP_ROWS = 500
+FILE_HISTORY_HINT = re.compile(r"文件|附件|文档|压缩包|\b(?:file|document|attachment|pdf|zip|txt)s?\b", re.I)
 IMAGE_HISTORY_HINT = re.compile(r"(图片|照片|截图|图里|那张图|上一张图|image|picture|photo|screenshot)", re.I)
 BOT_WAKE_SECONDS = 90
 _CONTEXT_HINT = re.compile(
@@ -125,41 +126,52 @@ class Queue:
             )
         self.db.commit()
 
-    def prune_media(self, enabled, history):
+    def prune_media(self, enabled, history, file_history=False):
         with self.db:
             if not enabled:
                 self.db.execute("DELETE FROM media_refs")
-            elif not history:
+            elif not (history or file_history):
                 self.db.execute("""DELETE FROM media_refs WHERE id IN (
                     SELECT id FROM messages WHERE state NOT IN ('pending','submitted'))""")
             else:
-                # General files never enter history; only active messages may keep them.
+                # Remove disabled categories from both ordinary and closed history.
                 closed = self.db.execute("""SELECT m.id,r.refs FROM media_refs r JOIN messages m
-                    USING(id) WHERE m.state='closed'""").fetchall()
+                    USING(id) WHERE m.state IN ('history','closed')""").fetchall()
                 for row in closed:
-                    images = [r for r in json.loads(row["refs"]) if r["mime"].startswith("image/")]
-                    if images:
-                        self.db.execute("UPDATE media_refs SET refs=? WHERE id=?", (json.dumps(images), row["id"]))
+                    original = json.loads(row["refs"])
+                    kept = [r for r in original if (history if r["mime"].startswith("image/") else file_history)]
+                    if kept == original:
+                        continue
+                    if kept:
+                        self.db.execute("UPDATE media_refs SET refs=? WHERE id=?", (json.dumps(kept), row["id"]))
                     else:
                         self.db.execute("DELETE FROM media_refs WHERE id=?", (row["id"],))
 
-    def media_for(self, row, quoted_id=None, earlier=False, allow_quote_cache=True):
+    def media_for(self, row, quoted_id=None, earlier=False, allow_quote_cache=True, *,
+                  earlier_files=False, allow_quoted_files=False, filename_query=""):
         result = []
         def add(values, scope):
             for value in values:
                 if any(existing["url"] == value["url"] for _, existing in result):
                     continue
-                if scope == "recent" and not value["mime"].startswith("image/"):
+                is_image = value["mime"].startswith("image/")
+                if scope == "quoted" and not (allow_quote_cache if is_image else allow_quoted_files):
+                    continue
+                if scope == "recent" and not (earlier if is_image else earlier_files):
+                    continue
+                if scope == "recent" and not is_image and filename_query and (
+                    value["name"].casefold() not in filename_query
+                ):
                     continue
                 result.append((scope, value))
         def load(mid):
             ref = self.db.execute("SELECT refs FROM media_refs WHERE id=?", (mid,)).fetchone()
             return json.loads(ref["refs"]) if ref else []
         add(load(row["id"]), "current")
-        if quoted_id and allow_quote_cache:
+        if quoted_id and (allow_quote_cache or allow_quoted_files):
             quote_id = self.opaque("message", self.instance, row["group_id"], quoted_id)
             add(load(quote_id), "quoted")
-        if earlier:
+        if earlier or earlier_files:
             refs = self.db.execute("""SELECT r.refs FROM media_refs r JOIN messages m USING(id)
                 WHERE m.group_id=? AND m.seq<? AND m.source_time<=? AND m.source_time>=?
                 ORDER BY m.seq DESC LIMIT 8""", (row["group_id"],row["seq"],row["source_time"],
@@ -168,7 +180,7 @@ class Queue:
                 add(json.loads(ref["refs"]), "recent")
         return result
 
-    def record(self, incoming, retain_history=True, retain_media_history=False):
+    def record(self, incoming, retain_history=True, retain_media_history=False, retain_file_history=False):
         if (incoming.group not in self.groups or not incoming.sender or
                 incoming.sender in self.bot_ids or not incoming.message_id or not (incoming.text.strip() or incoming.media)):
             return None
@@ -190,7 +202,7 @@ class Queue:
             ).fetchone():
                 eligible = False
             refs = list(incoming.media) if eligible else (
-                [r for r in incoming.media if r["mime"].startswith("image/")] if retain_media_history else [])
+                [r for r in incoming.media if (retain_media_history if r["mime"].startswith("image/") else retain_file_history)])
             if not eligible and (not retain_history or not (incoming.text.strip() or refs)):
                 return None
             self.db.execute(

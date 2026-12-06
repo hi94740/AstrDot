@@ -228,3 +228,26 @@ class MediaAdapterTests(unittest.IsolatedAsyncioTestCase):
             file_type=4,file_name="plain.txt",group_openid="allowed",srv_send_msg=False))])
         self.api.post_group_message.assert_awaited_once_with(group_openid="allowed",
             msg_id="media-only",msg_seq=1,msg_type=7,content="",media={"file_info":"fake media"})
+
+    async def test_file_history_is_opt_in_lazy_and_filters_named_requests(self):
+        self.dot.file_history = True
+        def file_event(msg,name):
+            event = Event(msg_id=msg, parts=())
+            event.raw.attachments = [{"content_type":"application/pdf", "filename":name,
+                "url":"https://multimedia.nt.qq.com.cn/download?fixture="+msg}]
+            return event
+        with patch.object(self.dot.tick.__globals__["_test_package"].main, "fetch",
+                          return_value={"mime":"application/pdf","name":"report.pdf","data":"JVBERi0="}) as fetch:
+            await self.dot.capture_qq_group(file_event("older","report.pdf"))
+            await self.dot.capture_qq_group(file_event("latest","other.pdf"))
+            await self.dot.tick()
+            fetch.assert_not_called()
+            self.dot.bridge.inbound.assert_not_called()
+            await self.dot.capture_qq_group(Event(msg_id="query",
+                parts=(At("bot"), Plain("看看 report.pdf")), api=self.api))
+            await self.dot.tick()
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[0]["name"], "report.pdf")
+        payload=self.dot.bridge.inbound.call_args.args[0]
+        self.assertEqual(payload["media"][0]["scope"],"recent")
+        self.assertNotIn("multimedia.nt.qq.com.cn",str(payload))

@@ -53,3 +53,20 @@ class MediaTests(unittest.TestCase):
             self.assertEqual(db.db.execute("SELECT count(*) FROM media_refs").fetchone()[0], 0)
         finally:
             db.close()
+
+    def test_history_categories_can_be_disabled_independently(self):
+        from core import Inbound, Queue
+        now = 100000
+        db = Queue(":memory:", "secret", "instance", ["g"], clock=lambda: now)
+        file = {"mime":"application/zip","name":"test.zip","url":"https://multimedia.nt.qq.com.cn/f"}
+        image = {"mime":"image/png","name":"test.png","url":"https://multimedia.nt.qq.com.cn/p"}
+        try:
+            db.record(Inbound("g", "u", "source", "", False, now, (file,image)),
+                      retain_media_history=True, retain_file_history=True)
+            db.prune_media(True, True, False)
+            db.record(Inbound("g", "u", "query", "刚才的附件", True, now))
+            row = db.pending()[0]
+            self.assertEqual(db.media_for(row, "source", earlier_files=True, allow_quoted_files=True),
+                             [("quoted",image)])
+        finally:
+            db.close()

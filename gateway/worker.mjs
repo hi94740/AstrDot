@@ -29,7 +29,7 @@ function validMedia(m,inbound=false){
  if(!fields(m,inbound?["mime","name","data","scope"]:["mime","name","data"]) ||
   !mediaTypes.includes(m.mime) || !plain(m.name,88) || /[\/\\<>]/u.test(m.name) ||
   !/^[\p{L}\p{N}_. -]+$/u.test(m.name) || m.name.startsWith(".") ||
-  (inbound && (!validScope(m.scope) || m.scope==="recent"&&!m.mime.startsWith("image/"))) ||
+  (inbound && !validScope(m.scope)) ||
   typeof m.data!=="string" || m.data.length===0 || m.data.length>maxBase64 ||
   m.data.length%4!==0 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(m.data)) return false;
  try{
