@@ -16,6 +16,30 @@ REPLY_SECONDS = 270  # Safety margin for QQ's 5-minute passive reply window.
 MESSAGE_LIMIT = 1200
 HISTORY_LIMIT = 8
 MAX_GROUP_ROWS = 500
+BOT_WAKE_SECONDS = 90
+_CONTEXT_HINT = re.compile(
+    r"刚才|上面|上文|上下文|前面|接着|继续|群里.{0,10}(聊|说|提)|聊天记录|回顾|总结|(?:earlier|context|previous messages)",
+    re.I,
+)
+
+
+def wants_history(text):
+    """Send recent context only when the current mention refers to it."""
+    return bool(_CONTEXT_HINT.search(text))
+
+
+class MentionGate:
+    """Keep normal text passive; bound wakeups by identified external bots."""
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.next_bot_wake = self.clock()
+
+    def permits(self, genuine_mention, other_bot):
+        return genuine_mention and (not other_bot or self.clock() >= self.next_bot_wake)
+
+    def mark(self, other_bot):
+        if other_bot:
+            self.next_bot_wake = self.clock() + BOT_WAKE_SECONDS
 
 
 @dataclass(frozen=True)
@@ -79,13 +103,22 @@ class Queue:
     def opaque(self, *parts):
         return hmac.new(self.key, json.dumps(parts, ensure_ascii=False).encode(), hashlib.sha256).hexdigest()
 
-    def prune(self):
+    def prune(self, retain_history=True):
         self.db.execute("DELETE FROM messages WHERE source_time < ?", (int(self.clock()) - HISTORY_SECONDS,))
         self.db.execute("UPDATE messages SET state='closed' WHERE state IN ('pending','submitted') AND source_time <= ?",
                         (int(self.clock()) - REPLY_SECONDS,))
+        if not retain_history:
+            self.db.execute(
+                "DELETE FROM messages WHERE state='history' OR source_time <= ?",
+                (int(self.clock()) - REPLY_SECONDS,),
+            )
+            # Only the short-lived replay marker is needed after closing a request.
+            self.db.execute(
+                "UPDATE messages SET text='', sender_id='', message_id='' WHERE state='closed' AND text!=''"
+            )
         self.db.commit()
 
-    def record(self, incoming):
+    def record(self, incoming, retain_history=True):
         if (incoming.group not in self.groups or not incoming.sender or
                 incoming.sender in self.bot_ids or not incoming.message_id or not incoming.text.strip()):
             return None
@@ -106,6 +139,8 @@ class Queue:
                 (incoming.group, now - 12),
             ).fetchone():
                 eligible = False
+            if not eligible and not retain_history:
+                return None
             self.db.execute(
                 """INSERT INTO messages(id,group_id,sender_id,message_id,text,source_time,state)
                 VALUES (?,?,?,?,?,?,?)""",
@@ -123,7 +158,7 @@ class Queue:
             (int(self.clock()),),
         ).fetchall()
 
-    def payload(self, row):
+    def payload(self, row, include_history=True):
         group = self.opaque("group", self.instance, row["group_id"])
         mask = lambda user: self.opaque("sender", group, user)
         recent = self.db.execute("""
@@ -131,7 +166,7 @@ class Queue:
             AND source_time >= ? ORDER BY seq DESC LIMIT ?""",
             (row["group_id"], row["seq"], row["source_time"],
              int(self.clock()) - HISTORY_SECONDS, HISTORY_LIMIT),
-        ).fetchall()
+        ).fetchall() if include_history else []
         return {
             "id": row["id"], "group": group, "sender": mask(row["sender_id"]), "text": row["text"],
             "history": [{"sender": mask(item["sender_id"]), "text": item["text"][:320]} for item in reversed(recent)],
@@ -197,7 +232,7 @@ class Bridge:
             raise ValueError("Unknown bridge route")
         headers = {
             "Authorization": "Bearer " + self.token, "Accept": "application/json",
-            "Content-Type": "application/json",
+            "Content-Type": "application/json", "User-Agent": "AstrDot/0.1.0",
         }
         if self.site_token:
             headers["OAI-Sites-Authorization"] = "Bearer " + self.site_token
