@@ -6,7 +6,7 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from core import Bridge, HISTORY_SECONDS, Inbound, Queue, REPLY_SECONDS, reply_text, source_epoch
+from core import Bridge, HISTORY_SECONDS, Inbound, MentionGate, Queue, REPLY_SECONDS, reply_text, source_epoch, wants_history
 
 
 class QueueTests(unittest.TestCase):
@@ -87,6 +87,46 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.queue.pending())
         self.assertEqual(self.queue.claim_reply(x), (None, True))
 
+    def test_history_off_keeps_no_background_or_closed_content(self):
+        self.msg("old-cache", sender="guest")
+        skip = Inbound("A", "guest", "ordinary", "private context", False, self.now)
+        self.assertIsNone(self.queue.record(skip, retain_history=False))
+        self.queue.prune(retain_history=False)
+        self.assertEqual(self.queue.db.execute("SELECT count(*) FROM messages").fetchone()[0], 0)
+        mid = self.msg("real-mention", mention=True)
+        self.assertTrue(self.queue.claim_reply(mid)[1])
+        self.queue.prune(retain_history=False)
+        row = self.queue.db.execute(
+            "SELECT text, sender_id, message_id FROM messages WHERE id=?", (mid,)
+        ).fetchone()
+        self.assertEqual(tuple(row), ("", "", ""))
+        self.assertEqual(self.queue.claim_reply(mid), (None, True))
+
+    def test_history_only_in_payload_when_requested(self):
+        self.msg("history", sender="other-bot", content="another bot said hello")
+        self.msg("mention", mention=True)
+        row = self.queue.pending()[0]
+        self.assertEqual(self.queue.payload(row, include_history=False)["history"], [])
+        self.assertEqual(self.queue.payload(row, include_history=True)["history"][0]["text"],
+                         "another bot said hello")
+
+
+class MentionGateTests(unittest.TestCase):
+    def test_other_bot_mentions_share_a_cooldown(self):
+        now = 100
+        gate = MentionGate(lambda: now)
+        self.assertFalse(gate.permits(False, True))
+        self.assertTrue(gate.permits(True, True))
+        gate.mark(True)
+        self.assertFalse(gate.permits(True, True))
+        self.assertTrue(gate.permits(True, False))
+        now += 90
+        self.assertTrue(gate.permits(True, True))
+
+    def test_context_hint_is_opt_in_per_mention(self):
+        self.assertFalse(wants_history("你好，今天怎么样？"))
+        self.assertTrue(wants_history("刚才群里在说什么？"))
+
 
 class TransportTests(unittest.TestCase):
     def test_timestamps_and_plain_mentions(self):
@@ -124,6 +164,7 @@ class TransportTests(unittest.TestCase):
         request = b.opener.open.call_args.args[0]
         self.assertEqual(request.full_url, "https://example.invalid/bridge/inbound")
         self.assertEqual(request.get_header("Authorization"), "Bearer " + "a"*42)
+        self.assertEqual(request.get_header("User-agent"), "AstrDot/0.1.0")
         self.assertEqual(request.get_method(), "POST")
 
 
