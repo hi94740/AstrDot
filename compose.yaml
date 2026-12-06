@@ -1,0 +1,15 @@
+name: astrdot
+services:
+  astrbot:
+    image: soulter/astrbot:v4.30.3
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:16185:6185"
+    volumes:
+      - ./data:/AstrBot/data
+    env_file:
+      - path: ./.env
+        required: false
+    environment:
+      ASTRBOT_DISABLE_METRICS: "1"
+    mem_limit: 2g

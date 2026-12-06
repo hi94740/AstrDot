@@ -1,0 +1,7 @@
+name: astrbot_plugin_astrdot
+display_name: AstrDot
+desc: QQ Official Bot to personal dot event and bounded passive reply bridge
+version: v0.1.0
+author: AstrDot contributors
+repo: https://github.com/hi94740/AstrDot
+astrbot_version: ">=4.30.3,<4.31.0"
