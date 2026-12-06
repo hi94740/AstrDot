@@ -1,4 +1,5 @@
 """Pin the test adapter shape to the official BotPy/AstrBot v4.30.3 fields."""
+import base64
 import importlib.util
 import logging
 import sys
@@ -81,6 +82,8 @@ def load_plugin():
         spec = importlib.util.spec_from_file_location("test_astrdot.main", path / "main.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    package.main = module
+    module._test_package = package
     return module.AstrDot
 
 
@@ -160,3 +163,68 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.api.post_group_message.await_count, 1)
         self.assertEqual(self.api.post_group_message.call_args.kwargs["msg_id"], "source")
         self.dot.bridge.ack.assert_called_once_with(req)
+
+
+class MediaAdapterTests(unittest.IsolatedAsyncioTestCase):
+    asyncTearDown = AdapterTests.asyncTearDown
+
+    async def asyncSetUp(self):
+        await AdapterTests.asyncSetUp(self)
+        self.dot.retain_history = True
+        self.dot.media_enabled = True
+        self.dot.image_history = True
+
+    def fixture(self, media="image/png", key="image"):
+        return {"content_type":media,"filename":"test.png",
+                "url":"https://multimedia.nt.qq.com.cn/download?fixture="+key}
+
+    async def test_saves_image_only_without_waking_or_downloading(self):
+        source = Event(msg_id="picture", parts=())
+        source.raw.attachments = [self.fixture(), self.fixture("application/pdf","pdf")]
+        with patch.object(self.dot.tick.__globals__["_test_package"].main, "fetch") as fetch:
+            await self.dot.capture_qq_group(source)
+            await self.dot.tick()
+            fetch.assert_not_called()
+        self.assertEqual(self.dot.routes,{})
+        self.assertFalse(self.dot.bridge.inbound.called)
+        row = self.dot.queue.db.execute("SELECT refs FROM media_refs").fetchone()
+        self.assertIn("image/png",row["refs"])
+        self.assertNotIn("application/pdf",row["refs"])
+
+    async def test_recent_and_inline_quote_without_reference_id(self):
+        source = Event(msg_id="picture", parts=())
+        source.raw.attachments = [self.fixture()]
+        await self.dot.capture_qq_group(source)
+        request = Event(msg_id="ask", parts=(At("bot"),Plain("刚才的截图是什么？")),api=self.api)
+        request.raw.message_type = 103
+        request.raw.msg_elements = [{"attachments":[self.fixture("image/png","inline")]}]
+        await self.dot.capture_qq_group(request)
+        with patch.object(self.dot.tick.__globals__["_test_package"].main, "fetch",return_value={"mime":"image/jpeg","name":"test.jpg","data":"/9j/2Q=="}) as fetch:
+            await self.dot.tick()
+            self.assertEqual(fetch.call_count,2)
+        payload=self.dot.bridge.inbound.call_args.args[0]
+        self.assertEqual([x["scope"] for x in payload["media"]],["quoted","recent"])
+        self.assertNotIn("multimedia.nt.qq.com.cn",str(payload))
+
+    async def test_attachment_only_mention_and_passive_file_reply(self):
+        request = Event(msg_id="media-only",parts=(At("bot"),),api=self.api)
+        request.raw.attachments = [self.fixture()]
+        received = []
+        async def upload(path, **kwargs):
+            received.append((Path(path).name,Path(path).read_bytes(),kwargs))
+            return {"file_info":"fake media"}
+        request.upload_group_and_c2c_media = upload
+        await self.dot.capture_qq_group(request)
+        req, = self.dot.routes
+        self.dot.bridge.replies.return_value=[{"id":req,"attachment":{
+            "mime":"text/plain","name":"plain.txt","data":base64.b64encode(b"fixture").decode()}}]
+        with patch.object(self.dot.tick.__globals__["_test_package"].main, "fetch",side_effect=ValueError("expired")):
+            await self.dot.tick()
+            await self.dot.tick()
+        payload=self.dot.bridge.inbound.call_args.args[0]
+        self.assertTrue(payload["media_unavailable"])
+        self.assertEqual(payload["text"],"［附件］")
+        self.assertEqual(received,[("plain.txt",b"fixture",dict(
+            file_type=4,file_name="plain.txt",group_openid="allowed",srv_send_msg=False))])
+        self.api.post_group_message.assert_awaited_once_with(group_openid="allowed",
+            msg_id="media-only",msg_seq=1,msg_type=7,content="",media={"file_info":"fake media"})

@@ -11,12 +11,12 @@ QQ 原群 ← 带原消息 ID 的被动回复 ← AstrBot 轮询 ← 网关 ← 
 - 群号、成员与原消息 ID 留在 AstrBot，网关只接收不透明 ID、提问及有限的同群文本。事件只含请求编号。网关不会让聊天内容作为系统指令。
 - 回复只能关联到原请求、原群和原消息 ID；过期或失败不会自动变成主动推送。QQ 的主动发言权限与限额另测，本版无任意群发送工具。
 - QQ 推送的其他机器人消息可进入上下文，真正 @ 才可能唤醒；可识别的机器人共用 90 秒唤醒限频，仍忽略自身消息。腾讯是否推送官方机器人之间的消息，需要在对应群里实测。
-- 第一版只做文本。未实现跨群检索、私聊、附件、群管理或使用聊天内容触发外部操作。
+- 默认只做文本，附件可选开启。未实现跨群检索、私聊、群管理或使用聊天内容触发外部操作。
 
 ## 独立运行
 
 1. 准备支持 Docker Compose 的宿主机。此仓库使用 AstrBot v4.30.3，管理页仅绑定宿主机的 `127.0.0.1:16185`。复制 `.env.example` 到 `.env`，设置权限 600，未配置时不启用桥接。
-2. 将 `plugin/` 下的 `main.py`、`core.py` 和 `metadata.yaml` 复制到 `data/plugins/astrbot_plugin_astrdot/`，运行 `docker compose up -d`。通过宿主机本地浏览器首次登录并修改管理密码。不要公开管理页或容器日志。
+2. 将 `plugin/` 下的 `main.py`、`core.py`、`media.py` 和 `metadata.yaml` 复制到 `data/plugins/astrbot_plugin_astrdot/`，运行 `docker compose up -d`。通过宿主机本地浏览器首次登录并修改管理密码。不要公开管理页或容器日志。
 3. 在 AstrBot 中使用 [QQ 官方 WebSocket 适配器](https://docs.astrbot.app/platform/qqofficial/websockets.html)。仅接入群主明确允许的群。要使用近期上下文，先告知成员，再在手机 QQ 群设置开启「获取群内全部消息」，并设置 `ASTRDOT_HISTORY_ENABLED=1`。设回 `0` 并重启容器可停止普通消息缓存并清理既有上下文。平台 ID 用 AstrBot 配置中的适配器 ID；群 OpenID 可在测试事件对应的本地 `/sid` 中核对。致密权限场景下限制允许触发的发送者。
 4. [部署私有 MCP 网关](docs/gateway.md)，将网关 URL 和两类对应凭据写入本机 `.env`，用 `docker compose up -d` 更新专用容器。在 Dot 私聊中连接私有插件并明确授权订阅。在独立实例关闭 AstrBot 自带的对话模型（`provider_settings.enable=false`）、内置指令和追踪，以免原生 AI 同时回复或报找不到提供商。桥接请求使用明确的 `AstrDot/0.1.0` 客户端标识。
 5. 验收：默认普通群消息不缓存也不唤醒；开启上下文后普通消息仅进入本地短期缓存。真实 @ 并发出问题，应只唤醒一次，回复只回到原群。确认 @ 别人、@全体、其他群、重复事件以及晚到回复不会发送消息。主动发言如需支持，先在同一测试群里单独核对 QQ 权限。
@@ -37,3 +37,10 @@ node --test gateway/test.mjs  # Node 24+
 ## 许可证
 
 [GNU Affero General Public License v3.0](LICENSE)，与 AstrBot v4.30.3 一致。
+
+## 可选附件支持
+
+默认关闭。群友知情后，可按 [私有网关说明](docs/gateway.md#optional-small-attachments-default-off)
+开启 @ 消息及明确引用中的图片和小文件；可另开近期图片历史（最多 24 小时）。
+普通图片不唤醒，也不后台批量下载；明确 @ 提问时才取对应的近期图片。
+不回填旧聊天，不扩展主动发言或跨群发送。

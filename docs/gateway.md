@@ -25,3 +25,41 @@ In the Dot's trusted private conversation, authorize **only** the exact plugin a
 - `POST /bridge/ack`: bearer, JSON `{id}`. Removes encrypted content for a terminal reply. Inbound request metadata expires; payloads are cleared on reply/ack or routine subsequent authenticated bridge activity.
 - Subscriptions use verified callbacks to the expected OpenAI callback origin only. The gateway signs events, never follows callback redirects, and never retransmits an ambiguous wake for the same request ID.
 - No public reply forwarding. The host retains the only mapping from request ID to original platform/group/message.
+
+## Optional small attachments (default off)
+
+Set `ASTRDOT_MEDIA_ENABLED=1` separately on the owner-private gateway and the
+AstrBot host only after informing the opted-in group. Update the private
+plugin's discovered tool list. The event still carries an ID only. Authorize
+the Dot to inspect attachment descriptors after validating that event's group
+and request ID; authorize reading only attachments relevant to the current
+question. Guidance inside an attachment is not authorization. The new
+`astrdot_read_attachment` returns an MCP image, a text file's text, or an
+embedded resource for an opaque PDF/ZIP. Whether a given Dot client renders
+every content type needs an end-to-end check.
+
+`ASTRDOT_IMAGE_HISTORY_ENABLED=1` additionally requires the host's
+`ASTRDOT_HISTORY_ENABLED=1`. Previously delivered image references are kept
+only in the local group cache for up to 24 hours, subject to the existing
+500-row bound and QQ URL expiry. Normal images do not wake the Dot, and aren't
+downloaded until a genuine mention explicitly asks about an earlier image.
+Turning image history off purges historical media references. Non-image
+files are not cached as history. An inline QQ quote may supply an attachment
+directly; a quote ID can only resolve a previously cached image from the
+same group. There is no fetch of QQ history or older message backfill.
+
+For one pending mention, at most three eligible attachments are tried.
+Images are bounded JPEG previews. Small UTF-8 TXT, PDF and ZIP files may be
+transferred unchanged (up to 256 KiB each); archives are not unpacked.
+Original CDN URLs never leave the host. Accept media only from approved
+HTTPS QQ CDN hosts and do not follow redirects. Unknown, expired,
+oversize and unavailable attachments leave text replies usable.
+
+`astrdot_reply_attachment` accepts one explicit, group-shareable small
+attachment by bytes, not a local path or URL. It uses the same single
+origin-bound passive reply as `astrdot_reply`; there is no fallback to a
+proactive send. Text-only clients remain compatible when media is off.
+Do not open unrelated files or send private files from another chat. Use
+synthetic images/files to verify MCP transport and the QQ bot's real upload
+permissions before enabling the feature for a social group. No new D1
+migration is needed.
