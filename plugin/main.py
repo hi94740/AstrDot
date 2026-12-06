@@ -10,7 +10,7 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At, Plain
 from astrbot.api.star import Context, Star, StarTools, register
 
-from .core import Bridge, Inbound, Queue, REPLY_SECONDS, reply_text, source_epoch
+from .core import Bridge, Inbound, MentionGate, Queue, REPLY_SECONDS, reply_text, source_epoch, wants_history
 
 
 def env_set(key):
@@ -24,6 +24,8 @@ class AstrDot(Star):
         self.queue = self.bridge = self.worker = None
         self.routes = {}
         self.observed_self_ids = {}
+        self.mention_gate = MentionGate()
+        self.retain_history = os.getenv("ASTRDOT_HISTORY_ENABLED", "0") == "1"
         self.platform_id = os.getenv("ASTRDOT_PLATFORM_ID", "").strip()
 
     async def initialize(self):
@@ -36,8 +38,13 @@ class AstrDot(Star):
             raise ValueError("AstrDot supports at most eight explicitly configured groups per instance")
         self.bridge = Bridge(url, token, os.getenv("ASTRDOT_SITE_TOKEN", ""))
         data = Path(StarTools.get_data_dir("astrbot_plugin_astrdot"))
-        self.queue = Queue(data / "messages.sqlite", token, self.platform_id, groups,
+        db = data / "messages.sqlite"
+        fd = os.open(db, os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+        os.chmod(db, 0o600)
+        self.queue = Queue(db, token, self.platform_id, groups,
                            env_set("ASTRDOT_SENDERS"), env_set("ASTRDOT_SELF_IDS"))
+        self.queue.prune(retain_history=self.retain_history)
         self.worker = asyncio.create_task(self.run_worker())
         logger.info("AstrDot enabled for consented QQ group messages.")
 
@@ -73,8 +80,7 @@ class AstrDot(Star):
             str(m.id) for m in authoritative if getattr(m, "id", None)
         )
         if (not sender or sender == mine or sender in self.queue.bot_ids
-                or sender in self.observed_self_ids[group]
-                or getattr(raw.author, "is_bot", False) is True):
+                or sender in self.observed_self_ids[group]):
             return
         # The tagged adapter also inserts a self-At for GROUP_AT_MESSAGE_CREATE
         # when Tencent leaves its mentions list empty.
@@ -82,15 +88,28 @@ class AstrDot(Star):
             isinstance(part, At) and str(part.qq) == mine
             for part in event.get_messages()
         )
-        called = bool(authoritative) or normalized_self_at
+        raw_data = getattr(raw, "raw_data", None)
+        author_data = raw_data.get("author") if isinstance(raw_data, dict) else None
+        other_bot = (
+            any(getattr(raw.author, key, False) is True for key in ("is_bot", "bot"))
+            or (isinstance(author_data, dict)
+                and any(author_data.get(key) is True for key in ("is_bot", "bot")))
+        )
+        called = self.mention_gate.permits(bool(authoritative) or normalized_self_at, other_bot)
+        if not (called or self.retain_history):
+            return
         stamp = source_epoch(getattr(raw, "timestamp", None))
         if stamp is None:
             return
         original_id = str(getattr(raw, "id", "") or "")
         text = "".join(part.text for part in event.get_messages() if isinstance(part, Plain))
-        self.queue.prune()
-        request_id = self.queue.record(Inbound(group, sender, original_id, text, called, stamp))
+        self.queue.prune(retain_history=self.retain_history)
+        request_id = self.queue.record(
+            Inbound(group, sender, original_id, text, called, stamp),
+            retain_history=self.retain_history,
+        )
         if request_id:
+            self.mention_gate.mark(other_bot)
             api = getattr(getattr(event, "bot", None), "api", None)
             if api is not None and callable(getattr(api, "post_group_message", None)):
                 self.routes[request_id] = (stamp + REPLY_SECONDS, api)
@@ -110,7 +129,7 @@ class AstrDot(Star):
             await asyncio.sleep(3)
 
     async def tick(self):
-        self.queue.prune()
+        self.queue.prune(retain_history=self.retain_history)
         now = time.time()
         self.routes = {k: v for k, v in self.routes.items() if v[0] > now}
         for row in self.queue.pending():
@@ -118,7 +137,10 @@ class AstrDot(Star):
                 self.queue.claim_reply(row["id"])
                 continue
             try:
-                await asyncio.to_thread(self.bridge.inbound, self.queue.payload(row))
+                payload = self.queue.payload(
+                    row, include_history=self.retain_history and wants_history(row["text"]),
+                )
+                await asyncio.to_thread(self.bridge.inbound, payload)
             except Exception:
                 self.queue.submitted(row["id"], False)
             else:
