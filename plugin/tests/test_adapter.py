@@ -191,7 +191,7 @@ class MediaAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("image/png",row["refs"])
         self.assertNotIn("application/pdf",row["refs"])
 
-    async def test_recent_and_inline_quote_without_reference_id(self):
+    async def test_recent_image_ignores_unreferenced_inline_attachment(self):
         source = Event(msg_id="picture", parts=())
         source.raw.attachments = [self.fixture()]
         await self.dot.capture_qq_group(source)
@@ -201,9 +201,9 @@ class MediaAdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.dot.capture_qq_group(request)
         with patch.object(self.dot.tick.__globals__["_test_package"].main, "fetch",return_value={"mime":"image/jpeg","name":"test.jpg","data":"/9j/2Q=="}) as fetch:
             await self.dot.tick()
-            self.assertEqual(fetch.call_count,2)
+            self.assertEqual(fetch.call_count,1)
         payload=self.dot.bridge.inbound.call_args.args[0]
-        self.assertEqual([x["scope"] for x in payload["media"]],["quoted","recent"])
+        self.assertEqual([x["scope"] for x in payload["media"]],["recent"])
         self.assertNotIn("multimedia.nt.qq.com.cn",str(payload))
 
     async def test_attachment_only_mention_and_passive_file_reply(self):
@@ -251,3 +251,14 @@ class MediaAdapterTests(unittest.IsolatedAsyncioTestCase):
         payload=self.dot.bridge.inbound.call_args.args[0]
         self.assertEqual(payload["media"][0]["scope"],"recent")
         self.assertNotIn("multimedia.nt.qq.com.cn",str(payload))
+
+    async def test_matching_explicit_quote_opens_only_structured_attachment(self):
+        request = Event(msg_id="quote", parts=(At("bot"),Plain("这张图是什么？")),api=self.api)
+        request.raw.message_type = 103
+        request.raw.message_reference = {"message_id":"quoted-id"}
+        request.raw.msg_elements = [{"id":"quoted-id","attachments":[self.fixture()]}]
+        await self.dot.capture_qq_group(request)
+        with patch.object(self.dot.tick.__globals__["_test_package"].main,"fetch",
+                          return_value={"mime":"image/jpeg","name":"t.jpg","data":"/9j/2Q=="}):
+            await self.dot.tick()
+        self.assertEqual(self.dot.bridge.inbound.call_args.args[0]["media"][0]["scope"],"quoted")

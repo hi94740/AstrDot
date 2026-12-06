@@ -121,11 +121,12 @@ class AstrDot(Star):
             if not isinstance(quote_id, str) or not 0 < len(quote_id) <= 256:
                 quote_id = None
             elements = get_field(raw, "msg_elements")
-            if isinstance(elements, list) and elements and str(get_field(raw, "message_type")) == "103":
-                inline = collect(elements[0])
-                inline_id = get_field(elements[0], "id") or get_field(elements[0], "message_id")
-                if quote_id is None and isinstance(inline_id, str) and 0 < len(inline_id) <= 256:
-                    quote_id = inline_id
+            if quote_id and isinstance(elements, list) and elements and str(get_field(raw, "message_type")) == "103":
+                # Type 103 without message_reference can be an unrelated passive echo.
+                element = elements[0]
+                inline_id = get_field(element, "id") or get_field(element, "message_id")
+                if inline_id == quote_id:
+                    inline = collect(element)
         self.queue.prune(retain_history=self.retain_history)
         request_id = self.queue.record(
             Inbound(group, sender, original_id, text or ("［引用附件］" if inline else ""), called, stamp, tuple(refs)),

@@ -9,6 +9,8 @@ class MediaTests(unittest.TestCase):
     def test_only_qq_attachment_host_from_sdk(self):
         base = "https://multimedia.nt.qq.com.cn"
         self.assertEqual(source_url(base+"/download?sig=test"),base+"/download?sig=test")
+        self.assertEqual(source_url("multimedia.nt.qq.com.cn/download"),base+"/download")
+        self.assertIsNone(source_url("multimedia.nt.qq.com.cn.invalid/download"))
         for url in (base+".invalid/a","https://u@multimedia.nt.qq.com.cn/a",base+":88/a",
                     base+"/a#fragment","file:///private", "https://127.0.0.1/a",base+"/a\\b"):
             self.assertIsNone(source_url(url),url)

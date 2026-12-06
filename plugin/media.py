@@ -27,6 +27,9 @@ def source_url(value):
         return None
     if value.startswith("//"):
         value = "https:" + value
+    elif "://" not in value and value.split("/", 1)[0].lower() in CDN_HOSTS:
+        # QQ may omit the scheme. Normalize only a known CDN authority.
+        value = "https://" + value
     try:
         u = urlsplit(value)
         if (u.scheme == "https" and u.hostname in CDN_HOSTS and u.port in (None, 443)

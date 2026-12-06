@@ -48,9 +48,9 @@ TXT/PDF/ZIP file links under the same base switches and limits. It records
 only QQ's temporary URL, content type and display name, not the original file.
 A genuine mention must ask about a previous file or name the file to fetch it;
 named requests do not fall back to other files. Both switches default off;
-turning either one off removes its cached links. An inline QQ quote may supply
+turning either one off removes its cached links. An explicit matching QQ message reference may supply
 an attachment directly; a quote ID can only resolve a previously cached
-attachment in an enabled category from the same group. There is no fetch of QQ history or older message backfill.
+attachment in an enabled category from the same group. There is no fetch of QQ history or older message backfill. Passive echoes and URLs embedded in quoted prose are not treated as attachments.
 
 For one pending mention, at most three eligible attachments are tried.
 Images are bounded JPEG previews. Small UTF-8 TXT, PDF and ZIP files may be
