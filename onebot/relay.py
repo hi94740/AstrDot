@@ -8,7 +8,6 @@ import outgoing
 INSTANCE = 'onebot-private-v1'
 MAX = 262144
 NUM = re.compile(r'^-?[0-9]{1,20}$')
-URL = 'http://127.0.0.1:31996/'
 STATE = Path(os.getenv('ASTRDOT_ONEBOT_STATE_DIR', '/state'))
 FIXED = 'AstrDot OneBot connection verified.'
 STOP = threading.Event()
@@ -47,6 +46,12 @@ def stage():
 def audit(s): print(s,flush=True)
 def history_enabled():
     return (STATE/'history-enabled').is_file() and not (STATE/'history-off').exists()
+def local_port(name, default):
+    raw=os.getenv(name,str(default))
+    if not re.fullmatch(r'[0-9]{1,5}',raw) or not 1024<=int(raw)<=65535:
+        raise ValueError(name+' must be a non-privileged loopback port')
+    return int(raw)
+
 def main():
     group=os.environ['ASTRDOT_ONEBOT_GROUP']; code=os.getenv('ASTRDOT_ONEBOT_BIND_PHRASE', '').strip(); key=os.environ['ASTRDOT_BRIDGE_TOKEN']
     if not re.fullmatch(r'[1-9][0-9]{4,14}', group): raise ValueError('one explicit numeric group is required')
@@ -54,6 +59,11 @@ def main():
     db=Queue(STATE/'messages.sqlite',key,INSTANCE,[group]); alias=db.opaque('group',INSTANCE,group)
     if sys.argv[1:] == ['--alias']:
         print(alias); return
+    api_port=local_port('ASTRDOT_ONEBOT_HTTP_PORT',31996)
+    outgoing.PORT=local_port('ASTRDOT_ONEBOT_MEDIA_PORT',31997)
+    if api_port==outgoing.PORT:
+        raise ValueError('OneBot and attachment listeners need different ports')
+    api_url=f'http://127.0.0.1:{api_port}/'
     bridge=Bridge(os.environ['ASTRDOT_BRIDGE_URL'],key,os.environ.get('ASTRDOT_SITE_TOKEN',''))
     opener=urllib.request.build_opener(NoRedirect(),urllib.request.ProxyHandler({}))
     token=Path(os.getenv('ASTRDOT_ONEBOT_TOKEN_FILE', '/run/astrdot/onebot-token')).read_text().strip()
@@ -61,7 +71,7 @@ def main():
         raise ValueError('OneBot requires a random token of at least 32 ASCII characters')
     def api(k, val=None):
         if k not in ('_events','get_status','get_login_info','get_group_info','send_group_msg','upload_group_file'): raise ValueError('unexpected action')
-        req=urllib.request.Request(URL+k,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},data=None if k=='_events' else json.dumps(val or {}).encode())
+        req=urllib.request.Request(api_url+k,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},data=None if k=='_events' else json.dumps(val or {}).encode())
         r=opener.open(req,timeout=14 if k=='_events' else 7)
         if k=='_events': return r
         with r: raw=r.read(MAX+1)

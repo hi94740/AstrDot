@@ -43,6 +43,14 @@ class IntakeTest(unittest.TestCase):
         parts=[{'type':'at','data':{'qq':11}},{'type':'image','data':{'url':'http://127.0.0.1/x'}}]
         self.assertEqual(self.parse(message=parts)[0].media,())
 
+    @patch.dict('os.environ', {'QA_HTTP_PORT': '31998'})
+    def test_loopback_port_is_numeric_and_non_privileged(self):
+        self.assertEqual(relay.local_port('QA_HTTP_PORT',31996),31998)
+        self.assertEqual(relay.local_port('QA_MISSING_PORT',31997),31997)
+        for bad in ('http://other:3131','65536','80','-1'):
+            with patch.dict('os.environ',{'QA_HTTP_PORT':bad}), self.assertRaises(ValueError):
+                relay.local_port('QA_HTTP_PORT',31996)
+
     def test_defaults_to_hold_and_history_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(relay,'STATE',Path(tmp)):
             self.assertEqual(relay.stage(),'hold')
