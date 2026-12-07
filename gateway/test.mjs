@@ -6,7 +6,7 @@ import {readFileSync} from "node:fs";
 import {randomBytes,createHmac} from "node:crypto";
 import worker from "./worker.mjs";
 
-function setup(){
+function setup(media=false){
  const sqlite=new DatabaseSync(":memory:");
  sqlite.exec(readFileSync(new URL("./drizzle/0000_bridge.sql",import.meta.url),"utf8"));
  const DB={prepare(query){ const st=sqlite.prepare(query); const bind=(...a)=>({
@@ -14,7 +14,7 @@ function setup(){
  });return {...bind(),bind};}};
  const master=randomBytes(32).toString("base64"), bridge=randomBytes(32).toString("hex");
  const webhookKey=randomBytes(32);
- const env={DB,ASTRDOT_OWNER_ID:"owner-test",ASTRDOT_MASTER_KEY:master,ASTRDOT_BRIDGE_TOKEN:bridge};
+ const env={DB,ASTRDOT_OWNER_ID:"owner-test",ASTRDOT_MASTER_KEY:master,ASTRDOT_BRIDGE_TOKEN:bridge,ASTRDOT_MEDIA_ENABLED:media?"1":"0"};
  const call=async(path,{input,owner,token,method=input===undefined?"GET":"POST"}={})=>{
   const headers={"content-type":"application/json"};
   if(owner)headers["oai-authenticated-user-id"]=owner;
@@ -72,4 +72,58 @@ test("signed nonce only wake, dedupe, encrypted text, origin-bound one reply, ex
  assert.equal((await s.inbound(second))[0],202);
  s.sqlite.prepare("UPDATE turns SET drop_at=0 WHERE id=?").run(second.id);
  assert.deepEqual(await parsed("astrdot_read_mention",{id:second.id}),{status:"not_pending"});
+});
+
+test("media off by default, strict pending attachment and passive reply",async(t)=>{
+ const off=setup(), s=setup(true), events=[];
+ const jpeg=Buffer.from([255,216,255,217]).toString("base64");
+ const photo={scope:"recent",mime:"image/jpeg",name:"测试照片.jpg",data:jpeg};
+ const txt={mime:"text/plain",name:"附件.txt",data:Buffer.from("薄荷").toString("base64")};
+ assert.equal((await off.rpc("tools/list"))[1].result.tools.length,2);
+ assert.equal((await off.inbound({...mention,media:[photo]}))[0],400);
+ t.mock.method(globalThis,"fetch",async(_,options)=>{
+  const b=JSON.parse(options.body); events.push(b);
+  return Response.json(b.challenge?{challenge:b.challenge}:{received:true});
+ });
+ assert.ok((await s.subscribe())[1].result.id);
+ assert.equal((await s.inbound({...mention,media:[{...photo,url:"https://external.invalid"}]}))[0],400);
+ assert.equal((await s.inbound({...mention,media:[{...txt,scope:"wrong"}]}))[0],400);
+ assert.equal((await s.inbound({...mention,media:[{...photo,data:txt.data}]}))[0],400);
+ assert.equal((await s.inbound({...mention,media:[photo,{...txt,scope:"recent"}]}))[0],202);
+ assert.deepEqual(events[1].data,{id});
+ const rpc=(name,args,owner)=>s.rpc("tools/call",{name,arguments:args},owner);
+ const summary=(await rpc("astrdot_read_mention",{id}))[1].result;
+ assert.equal(JSON.parse(summary.content[0].text).media[0].scope,"recent");
+ assert.ok(!summary.content[0].text.includes(jpeg));
+ assert.equal((await rpc("astrdot_read_attachment",{id,index:0},"other"))[0],403);
+ assert.equal((await rpc("astrdot_read_attachment",{id,index:0,destination:"other"}))[1].error.code,-32602);
+ assert.deepEqual((await rpc("astrdot_read_attachment",{id,index:0}))[1].result.content[0],
+   {type:"image",mimeType:"image/jpeg",data:jpeg});
+ assert.equal((await rpc("astrdot_read_attachment",{id,index:1}))[1].result.content[1].text,"薄荷");
+ assert.equal((await rpc("astrdot_read_attachment",{id,index:2}))[1].result.isError,true);
+ assert.equal((await rpc("astrdot_reply_attachment",{id,attachment:{...txt, name:"../other.txt"}}))[1].error.code,-32602);
+ assert.equal((await rpc("astrdot_reply_attachment",{id,attachment:txt,path:"/private"}))[1].error.code,-32602);
+ assert.equal(JSON.parse((await rpc("astrdot_reply_attachment",{id,attachment:txt}))[1].result.content[0].text).status,"queued");
+ assert.equal((await rpc("astrdot_read_attachment",{id,index:0}))[1].error.code,-32602);
+ assert.equal(JSON.parse((await rpc("astrdot_reply",{id,text:"another"}))[1].result.content[0].text).status,"existing_or_expired");
+ assert.deepEqual((await s.call("/bridge/replies",{token:s.bridge}))[1],{replies:[{id,text:"",attachment:txt}]});
+ await s.call("/bridge/ack",{input:{id},token:s.bridge});
+ assert.deepEqual((await s.call("/bridge/replies",{token:s.bridge}))[1],{replies:[]});
+});
+
+test("max-size media rows encrypt and round trip without leaking into event",async(t)=>{
+ const s=setup(true);
+ t.mock.method(globalThis,"fetch",async(_,options)=>{
+  const b=JSON.parse(options.body);
+  if(!b.challenge) assert.deepEqual(b.data,{id});
+  return Response.json(b.challenge?{challenge:b.challenge}:{received:true});
+ });
+ await s.subscribe();
+ const data=Buffer.alloc(262144,65).toString("base64");
+ const item={scope:"current",mime:"text/plain",name:"test.txt",data};
+ assert.equal((await s.inbound({...mention,media:[item,item,item]}))[0],202);
+ const row=s.sqlite.prepare("SELECT request FROM turns WHERE id=?").get(id);
+ assert.equal(row.request.includes(data),false);
+ assert.ok(row.request.length<2e6);
+ assert.equal((await s.rpc("tools/call",{name:"astrdot_read_attachment",arguments:{id,index:0}}))[1].result.content[1].text.length,262144);
 });

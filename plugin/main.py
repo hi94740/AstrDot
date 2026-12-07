@@ -1,7 +1,9 @@
 """AstrDot AstrBot v4.30.3 adapter for normal QQ official bot groups."""
 import asyncio
 import os
+import re
 import time
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import botpy.message
@@ -10,7 +12,9 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import At, Plain
 from astrbot.api.star import Context, Star, StarTools, register
 
-from .core import Bridge, Inbound, MentionGate, Queue, REPLY_SECONDS, reply_text, source_epoch, wants_history
+from .core import Bridge, Inbound, MentionGate, Queue, REPLY_SECONDS, FILE_HISTORY_HINT, IMAGE_HISTORY_HINT, reply_text, source_epoch, wants_history
+
+from .media import collect, decode_outgoing, fetch, get_field, MAX_ITEMS
 
 
 def env_set(key):
@@ -26,6 +30,10 @@ class AstrDot(Star):
         self.observed_self_ids = {}
         self.mention_gate = MentionGate()
         self.retain_history = os.getenv("ASTRDOT_HISTORY_ENABLED", "0") == "1"
+        self.media_enabled = os.getenv("ASTRDOT_MEDIA_ENABLED", "0") == "1"
+        self.image_history = self.media_enabled and self.retain_history and os.getenv("ASTRDOT_IMAGE_HISTORY_ENABLED", "0") == "1"
+        self.file_history = self.media_enabled and self.retain_history and os.getenv("ASTRDOT_FILE_HISTORY_ENABLED", "0") == "1"
+        self.media_routes = {}
         self.platform_id = os.getenv("ASTRDOT_PLATFORM_ID", "").strip()
 
     async def initialize(self):
@@ -45,6 +53,7 @@ class AstrDot(Star):
         self.queue = Queue(db, token, self.platform_id, groups,
                            env_set("ASTRDOT_SENDERS"), env_set("ASTRDOT_SELF_IDS"))
         self.queue.prune(retain_history=self.retain_history)
+        self.queue.prune_media(self.media_enabled, self.image_history, self.file_history)
         self.worker = asyncio.create_task(self.run_worker())
         logger.info("AstrDot enabled for consented QQ group messages.")
 
@@ -103,16 +112,34 @@ class AstrDot(Star):
             return
         original_id = str(getattr(raw, "id", "") or "")
         text = "".join(part.text for part in event.get_messages() if isinstance(part, Plain))
+        refs = collect(raw) if self.media_enabled and (called or self.image_history or self.file_history) else []
+        # Quote fields come exclusively from the authenticated QQ group event.
+        quote_id, inline = None, []
+        if self.media_enabled and called:
+            reference = get_field(raw, "message_reference")
+            quote_id = get_field(reference, "message_id")
+            if not isinstance(quote_id, str) or not 0 < len(quote_id) <= 256:
+                quote_id = None
+            elements = get_field(raw, "msg_elements")
+            if quote_id and isinstance(elements, list) and elements and str(get_field(raw, "message_type")) == "103":
+                # Type 103 without message_reference can be an unrelated passive echo.
+                element = elements[0]
+                inline_id = get_field(element, "id") or get_field(element, "message_id")
+                if inline_id == quote_id:
+                    inline = collect(element)
         self.queue.prune(retain_history=self.retain_history)
         request_id = self.queue.record(
-            Inbound(group, sender, original_id, text, called, stamp),
-            retain_history=self.retain_history,
+            Inbound(group, sender, original_id, text or ("［引用附件］" if inline else ""), called, stamp, tuple(refs)),
+            retain_history=self.retain_history, retain_media_history=self.image_history,
+            retain_file_history=self.file_history,
         )
         if request_id:
             self.mention_gate.mark(other_bot)
             api = getattr(getattr(event, "bot", None), "api", None)
             if api is not None and callable(getattr(api, "post_group_message", None)):
                 self.routes[request_id] = (stamp + REPLY_SECONDS, api)
+                if self.media_enabled:
+                    self.media_routes[request_id] = (event, quote_id, inline)
             else:
                 self.queue.claim_reply(request_id)
                 logger.warning("AstrDot passive reply API unavailable; request not forwarded.")
@@ -130,8 +157,10 @@ class AstrDot(Star):
 
     async def tick(self):
         self.queue.prune(retain_history=self.retain_history)
+        self.queue.prune_media(self.media_enabled, self.image_history, self.file_history)
         now = time.time()
         self.routes = {k: v for k, v in self.routes.items() if v[0] > now}
+        self.media_routes = {k: v for k, v in self.media_routes.items() if k in self.routes}
         for row in self.queue.pending():
             if row["id"] not in self.routes:
                 self.queue.claim_reply(row["id"])
@@ -140,6 +169,34 @@ class AstrDot(Star):
                 payload = self.queue.payload(
                     row, include_history=self.retain_history and wants_history(row["text"]),
                 )
+                if row["id"] in self.media_routes:
+                    _, quote_id, inline = self.media_routes[row["id"]]
+                    earlier = self.image_history and bool(IMAGE_HISTORY_HINT.search(row["text"])) and wants_history(row["text"])
+                    query = row["text"].casefold()
+                    named_file = bool(re.search(r"[\w-]\.(?:pdf|zip|txt)\b", query))
+                    files = self.file_history and (named_file or (bool(FILE_HISTORY_HINT.search(query)) and wants_history(query)))
+                    refs = self.queue.media_for(row, quote_id, earlier, self.image_history,
+                                               earlier_files=files, allow_quoted_files=self.file_history,
+                                               filename_query=query if named_file else "")
+                    refs.extend(("quoted", ref) for ref in inline)
+                    refs.sort(key=lambda item: {"current": 0, "quoted": 1, "recent": 2}[item[0]])
+                    media, seen = [], set()
+                    for scope, ref in refs:
+                        if len(seen) >= MAX_ITEMS:
+                            break
+                        if ref["url"] in seen:
+                            continue
+                        seen.add(ref["url"])
+                        try:
+                            # Independent transient downloads: stale QQ URLs do not block the text request.
+                            item = await asyncio.wait_for(asyncio.to_thread(fetch, ref), timeout=7)
+                        except Exception:
+                            continue
+                        media.append({**item, "scope": scope})
+                    if media:
+                        payload["media"] = media
+                    if seen and len(media) != len(seen):
+                        payload["media_unavailable"] = True
                 await asyncio.to_thread(self.bridge.inbound, payload)
             except Exception:
                 self.queue.submitted(row["id"], False)
@@ -154,15 +211,28 @@ class AstrDot(Star):
             row, ack = self.queue.claim_reply(mid)
             if row:
                 route = self.routes.get(mid)
-                if route and text and time.time() < route[0]:
+                attachment = item.get("attachment")
+                if route and (text or attachment) and time.time() < route[0]:
                     try:
-                        # Bypass AstrBot's automatic proactive fallback. Destination and
-                        # message ID come only from the locally authenticated QQ event.
-                        result = await asyncio.wait_for(
-                            route[1].post_group_message(group_openid=row["group_id"],
-                                msg_id=row["message_id"], msg_seq=1, msg_type=0, content=text),
-                            timeout=8,
-                        )
+                        payload = dict(group_openid=row["group_id"], msg_id=row["message_id"],
+                                       msg_seq=1, msg_type=0, content=text)
+                        if attachment:
+                            mm = self.media_routes.get(mid)
+                            if not self.media_enabled or not mm:
+                                raise ValueError("media disabled")
+                            event = mm[0]
+                            mime, name, raw = decode_outgoing(attachment)
+                            with TemporaryDirectory(prefix="astrdot-reply-") as tmp:
+                                path = Path(tmp) / name
+                                path.write_bytes(raw)
+                                media = await asyncio.wait_for(event.upload_group_and_c2c_media(
+                                    str(path), file_type=1 if mime.startswith("image/") else 4,
+                                    file_name=name, group_openid=row["group_id"], srv_send_msg=False,
+                                ), timeout=18)
+                            if time.time() >= route[0]:
+                                raise TimeoutError("passive reply expired")
+                            payload.update(msg_type=7, media=media)
+                        result = await asyncio.wait_for(route[1].post_group_message(**payload), timeout=8)
                         if not isinstance(result, dict) or not result.get("id"):
                             logger.warning("AstrDot QQ passive reply missing a platform receipt.")
                     except Exception:
@@ -170,3 +240,4 @@ class AstrDot(Star):
             if ack:
                 await asyncio.to_thread(self.bridge.ack, mid)
                 self.routes.pop(mid, None)
+                self.media_routes.pop(mid, None)
